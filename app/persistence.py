@@ -9,8 +9,11 @@ from app.state import global_store, server
 def handle_config(parts):
     command = parts[2::2]
     param = command[2]
-    print(f"Received CONFIG command: {command} and server[param]: {server[param]}")
-    return array(2) + bulk(param) + bulk(server[param])
+    value = server.get(param)
+    if not isinstance(value, str):
+        # Unknown (or internal, non-config) parameter: real Redis replies with an empty array.
+        return array(0)
+    return array(2) + bulk(param) + bulk(value)
 
 
 def get_aof_file_path(manifest_path):

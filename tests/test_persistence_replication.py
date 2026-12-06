@@ -66,3 +66,9 @@ def test_loads_rdb_written_by_real_redis(start_server, tmp_path):
     assert c("GET", "greeting") == "hello"
     assert c("GET", "later") == "x"
     assert c("CONFIG", "GET", "dbfilename") == ["dbfilename", "dump.rdb"]
+
+
+def test_config_get_unknown_parameter_returns_empty(server):
+    c = server.client()
+    assert c("CONFIG", "GET", "save") == []
+    assert c("PING") == "PONG"
