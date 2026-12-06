@@ -32,13 +32,15 @@ def handle_lrange(parts):
 def handle_lpush(parts):
     key = parts[4]
     value = parts[6:len(parts):2]  # Get all values to be pushed
-    if key not in global_store:
-        global_store[key] = [] # Initialize as a list
-    elif not isinstance(global_store[key], list):
-        return b"-ERR wrong type\r\n"
-    global_store[key] = value[::-1] + global_store[key]  # Prepend values
-    print(f"global_store[{key}]: {global_store[key]}")
-    increment_key_version(key)
+    cond = get_condition(key)
+    with cond:
+        if key not in global_store:
+            global_store[key] = []  # Initialize as a list
+        elif not isinstance(global_store[key], list):
+            return b"-ERR wrong type\r\n"
+        global_store[key][0:0] = value[::-1]  # Prepend in place
+        increment_key_version(key)
+        cond.notify()
     return integer(len(global_store[key]))
 
 

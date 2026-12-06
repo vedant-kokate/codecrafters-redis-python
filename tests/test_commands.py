@@ -60,6 +60,17 @@ def test_blpop_wakes_on_rpush(server):
     assert result["v"] == ["q", "job"]
 
 
+def test_blpop_wakes_on_lpush(server):
+    waiter, pusher = server.client(), server.client()
+    result = {}
+    t = threading.Thread(target=lambda: result.update(v=waiter("BLPOP", "q", "0")))
+    t.start()
+    time.sleep(0.2)
+    pusher("LPUSH", "q", "job")
+    t.join(5)
+    assert result["v"] == ["q", "job"]
+
+
 def test_blpop_times_out(r):
     start = time.time()
     assert r("BLPOP", "empty", "0.2") is None
