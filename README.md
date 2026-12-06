@@ -1,167 +1,91 @@
 [![progress-banner](https://backend.codecrafters.io/progress/redis/5524b540-1740-470e-a270-03e30a7b6e93)](https://app.codecrafters.io/users/vedant-kokate?r=2qF)
 
-# Redis Server in Python
+# Redis server in Python
 
-A Redis-compatible server implemented from scratch in Python as part of the [CodeCrafters "Build Your Own Redis" challenge](https://codecrafters.io/challenges/redis).
+A Redis-compatible server written from scratch in Python, using only the standard library (`socket`, `threading`, `bisect`). `redis-cli` can talk to it. It supports strings, lists, streams, sorted sets, geospatial commands, bitmaps, transactions with `WATCH`, pub/sub, users and passwords, RDB and AOF persistence, and primary/replica replication with `WAIT`.
 
-The goal was to go beyond implementing individual commands and understand the systems behind Redis: the RESP protocol, TCP connections, concurrency, transactions, persistence, replication, blocking operations, and data structures.
+It was built for the CodeCrafters [Build Your Own Redis](https://codecrafters.io/challenges/redis) challenge, and it passes every stage. I wanted to understand Redis as a system rather than only use it as a dependency.
 
-## What is implemented
-
-### Core server
-
-* TCP server with concurrent client connections
-* RESP protocol parsing and response encoding
-* Command dispatch and request handling
-* Multiple clients handled concurrently using Python threads
-* Key expiration with `PX`
-
-### Strings
-
-* `PING`
-* `ECHO`
-* `SET`
-* `GET`
-* `INCR`
-* `TYPE`
-* `KEYS`
-
-### Lists
-
-* `LPUSH`
-* `RPUSH`
-* `LPOP`
-* `BLPOP`
-* `LLEN`
-* `LRANGE`
-
-### Streams
-
-* `XADD`
-* `XRANGE`
-* `XREAD`
-
-### Transactions
-
-* `MULTI`
-* `EXEC`
-* `DISCARD`
-* `WATCH`
-* `UNWATCH`
-
-The implementation tracks key versions to detect modifications between `WATCH` and `EXEC`.
-
-### Replication
-
-* Primary/replica server roles
-* `PSYNC`
-* Replication offsets
-* Replica acknowledgements
-* `WAIT`
-* Command propagation to replicas
-
-### Pub/Sub
-
-* `SUBSCRIBE`
-* `UNSUBSCRIBE`
-* `PUBLISH`
-
-### Sorted sets
-
-* `ZADD`
-* `ZRANK`
-* `ZRANGE`
-* `ZCARD`
-* `ZSCORE`
-* `ZREM`
-
-### Geospatial operations
-
-* `GEOADD`
-* `GEOPOS`
-* `GEODIST`
-* `GEOSEARCH`
-
-Geospatial coordinates are encoded using an integer grid and bit interleaving, similar to the approach used by Redis for geospatial indexing.
-
-### Authentication and ACL
-
-* `AUTH`
-* `ACL`
-* User/password management
-* Per-connection authentication state
-
-## Architecture
-
-The server is intentionally implemented with a small number of primitives rather than relying on Redis-specific libraries.
-
-At a high level:
-
-```text
-Client
-  │
-  │ TCP
-  ▼
-RESP parser
-  │
-  ▼
-Command dispatcher
-  │
-  ├── Strings
-  ├── Lists
-  ├── Streams
-  ├── Transactions
-  ├── Pub/Sub
-  ├── Sorted Sets
-  ├── Geospatial
-  ├── Replication
-  └── ACL / Authentication
-  │
-  ▼
-In-memory data store
+```console
+$ ./your_program.sh --port 6379 &
+$ redis-cli GEOADD places 2.2944692 48.8584625 eiffel
+(integer) 1
+$ redis-cli GEOADD places -0.0884948 51.506479 london
+(integer) 1
+$ redis-cli GEODIST places eiffel london
+"339887.1768"
 ```
 
-Concurrency is handled with Python threads, locks, conditions, and per-connection state. Conditions are also used for blocking operations such as `BLPOP`.
+## Commands
 
-## Running locally
+| Area | Commands |
+| --- | --- |
+| Basics | `PING`, `ECHO`, `INFO`, `CONFIG GET`, `KEYS`, `TYPE` |
+| Strings | `SET` (with `PX`), `GET`, `INCR`, `STRLEN` |
+| Lists | `LPUSH`, `RPUSH`, `LPOP`, `BLPOP`, `LLEN`, `LRANGE` |
+| Streams | `XADD` (with `*` and `<ms>-*` IDs), `XRANGE`, `XREAD` (with `BLOCK` and `$`) |
+| Sorted sets | `ZADD`, `ZRANK`, `ZRANGE`, `ZCARD`, `ZSCORE`, `ZREM` |
+| Geospatial | `GEOADD`, `GEOPOS`, `GEODIST`, `GEOSEARCH ... FROMLONLAT ... BYRADIUS` |
+| Bitmaps | `SETBIT`, `GETBIT`, `BITCOUNT`, `BITOP AND/OR` |
+| Transactions | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` |
+| Pub/Sub | `SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH` |
+| Auth | `AUTH`, `ACL WHOAMI`, `ACL GETUSER`, `ACL SETUSER` |
+| Replication | `REPLCONF`, `PSYNC`, `WAIT` |
 
-The server entry point is:
+## How it's put together
 
-```bash
-app/main.py
+Each client connection gets its own thread. A connection reads up to 1024 bytes, parses the RESP array, and looks up the command name in `COMMAND_HANDLERS`, a table that maps each name to its handler function. Everything is stored in one Python dict, `global_store`.
+
+**Data types.**
+- Strings are stored as `(value, expiry)` pairs, and a key expires when it's read: `GET` deletes it if the time has passed.
+- Lists are Python lists.
+- A stream is a list of dicts, and each dict has an `id` field.
+- A sorted set is a list of `(score, member)` pairs, kept in order with `bisect.insort`, so `ZRANK` is just the position in the list.
+
+**Geo is built on sorted sets.** It works the same way as in real Redis. `GEOADD` maps the latitude and longitude onto a 26-bit grid each, interleaves the bits of the two numbers into one 52-bit integer, and stores that integer as the member's score. `GEOPOS` reverses this and returns the centre of the grid cell. `GEODIST` uses the haversine formula with the Earth radius Redis uses (6372797.560856 m), so its distances match real Redis.
+
+**Blocking commands.** Each key has its own `threading.Condition`. `BLPOP` and `XREAD BLOCK` wait on it with `wait_for(predicate, timeout)`. `RPUSH` and `XADD` notify it. (`LPUSH` doesn't, so a `BLPOP` that is already waiting only wakes up for `RPUSH`.)
+
+**Transactions and `WATCH`.** Every write increases a version number for the key it changed. `WATCH` remembers the current version of each watched key. If any of those versions has changed when `EXEC` runs, `EXEC` returns a null array and runs nothing. Queued commands are kept as parsed parts. `EXEC` turns them back into RESP and runs them through the normal parser.
+
+**Pub/Sub.** Once a connection subscribes to a channel, it can only run `(UN)SUBSCRIBE`, `PING` and `QUIT`, as in real Redis. In that state, `PING` replies with `["pong", ""]` instead of `+PONG`.
+
+**Users and passwords.** The `default` user starts with no password. After `ACL SETUSER default >secret`, the server stores the password's SHA-256 hash and removes `nopass`. From then on, new connections get `-NOAUTH` until they run `AUTH`.
+
+**Bitmaps.** Strings are stored as Latin-1, so each character is exactly one byte. That lets `SETBIT` and `BITOP` use Python strings as byte arrays.
+
+## Replication
+
+Start a replica with `--replicaof "<host> <port>"`. It runs the same handshake as Redis: `PING`, `REPLCONF listening-port`, `REPLCONF capa psync2`, `PSYNC ? -1`. Then it reads the `FULLRESYNC` line and the RDB file, using the RDB's length prefix to know how many bytes to read.
+
+One detail matters here. The primary often sends the first commands in the same TCP packet as the end of the RDB file. The replica keeps whatever bytes came after the RDB and processes them before reading anything else. Without that, it would silently lose those commands.
+
+After the handshake:
+- **Commands from the primary.** One read can hold several commands, so `split_commands` uses the RESP length prefixes to separate them.
+- **Offset.** The replica counts every byte it processes. It answers only `REPLCONF GETACK`, with that byte count.
+- **On the primary.** `SET` is forwarded to every replica, and the primary keeps its own byte count. `WAIT n timeout` sends `GETACK *` to all replicas. It then waits on a condition until `n` of them have reported an offset at least that high, or the timeout runs out.
+
+## Persistence
+
+- **RDB.** With `--dir` and `--dbfilename`, string keys and their expiry times (in seconds or milliseconds) are loaded from an RDB file at startup.
+- **AOF.** With `--appendonly yes`, the server creates `appendonlydir/` with a manifest and a `.1.incr.aof` file. It appends write commands (`SET`, `RPUSH`, `LPUSH`, `LPOP`, `BLPOP`, `XADD`, `INCR`) to that file in RESP format. With `--appendfsync always`, it flushes the file to disk after every write. At startup, the AOF is replayed through the same parser that handles clients.
+
+## Limitations
+
+- Client commands are parsed by splitting on `\r\n` and reading arguments at fixed positions. The server assumes each read from a client holds exactly one whole command, so pipelining from clients isn't supported. (The replication stream does handle several commands per read, as described above.)
+- Only `SET` is propagated to replicas.
+- `ZADD` takes one score/member pair per call. `ZRANGE` supports `-1` as the end index, but no other negative indexes.
+- `TYPE` returns `list` for sorted-set and geo keys, because they're stored as lists.
+- `GEOSEARCH` treats the radius as metres, whatever unit is given.
+- `KEYS` matches by substring, not glob patterns, and only `*` is handled as a special case.
+- There is no eviction, no RDB saving, and no AOF rewriting.
+
+## Running it
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.14 or newer.
+
+```sh
+./your_program.sh --port 6379
+./your_program.sh --port 6380 --replicaof "localhost 6379"
+./your_program.sh --dir /tmp/redis --dbfilename dump.rdb --appendonly yes
 ```
-
-Run it with:
-
-```bash
-./your_program.sh
-```
-
-The default Redis port is `6379`.
-
-You can then connect with the Redis CLI:
-
-```bash
-redis-cli -p 6379
-```
-
-For example:
-
-```text
-SET name Vedant
-GET name
-```
-
-## CodeCrafters
-
-This project was built against the CodeCrafters Redis challenge and completed all available stages.
-
-The original challenge is available at:
-
-https://codecrafters.io/challenges/redis
-
-## Why I built this
-
-I wanted to understand Redis as a system rather than only use it as a dependency.
-
-Building the server from scratch made concepts such as wire protocols, concurrent connections, transactions, replication, blocking operations, and data-structure implementations much more concrete.
