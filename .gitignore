@@ -174,3 +174,5 @@ cython_debug/
 .pypirc
 
 dump.rdb
+# macOS folder metadata
+.DS_Store
