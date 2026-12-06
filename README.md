@@ -36,6 +36,18 @@ $ redis-cli GEODIST places eiffel london
 
 Each client connection gets its own thread. A connection reads up to 1024 bytes, parses the RESP array, and looks up the command name in `COMMAND_HANDLERS`, a table that maps each name to its handler function. Everything is stored in one Python dict, `global_store`.
 
+The code in `app/` is split by area:
+
+| Module | What's in it |
+| --- | --- |
+| `main.py` | Command-line flags, the server socket and the accept loop |
+| `dispatch.py` | The command table, parsing and per-connection handling |
+| `state.py` | The keyspace, users, replicas, subscriptions and their locks |
+| `resp.py` | RESP encoding, and splitting a stream into separate commands |
+| `basics.py`, `bitmaps.py`, `lists.py`, `streams.py`, `sorted_sets.py`, `geo.py` | One module per data type |
+| `transactions.py`, `pubsub.py`, `auth.py` | `MULTI`/`WATCH`, pub/sub, and users and passwords |
+| `replication.py`, `persistence.py` | Both sides of replication, plus RDB, AOF and `CONFIG GET` |
+
 **Data types.**
 - Strings are stored as `(value, expiry)` pairs, and a key expires when it's read: `GET` deletes it if the time has passed.
 - Lists are Python lists.
@@ -44,7 +56,7 @@ Each client connection gets its own thread. A connection reads up to 1024 bytes,
 
 **Geo is built on sorted sets.** It works the same way as in real Redis. `GEOADD` maps the latitude and longitude onto a 26-bit grid each, interleaves the bits of the two numbers into one 52-bit integer, and stores that integer as the member's score. `GEOPOS` reverses this and returns the centre of the grid cell. `GEODIST` uses the haversine formula with the Earth radius Redis uses (6372797.560856 m), so its distances match real Redis.
 
-**Blocking commands.** Each key has its own `threading.Condition`. `BLPOP` and `XREAD BLOCK` wait on it with `wait_for(predicate, timeout)`. `RPUSH` and `XADD` notify it. (`LPUSH` doesn't, so a `BLPOP` that is already waiting only wakes up for `RPUSH`.)
+**Blocking commands.** Each key has its own `threading.Condition`. `BLPOP` and `XREAD BLOCK` wait on it with `wait_for(predicate, timeout)`. `RPUSH`, `LPUSH` and `XADD` notify it.
 
 **Transactions and `WATCH`.** Every write increases a version number for the key it changed. `WATCH` remembers the current version of each watched key. If any of those versions has changed when `EXEC` runs, `EXEC` returns a null array and runs nothing. Queued commands are kept as parsed parts. `EXEC` turns them back into RESP and runs them through the normal parser.
 
@@ -79,6 +91,40 @@ After the handshake:
 - `GEOSEARCH` treats the radius as metres, whatever unit is given.
 - `KEYS` matches by substring, not glob patterns, and only `*` is handled as a special case.
 - There is no eviction, no RDB saving, and no AOF rewriting.
+
+## Tests
+
+```sh
+python -m pytest tests
+```
+
+There are 23 end-to-end tests. Each one starts the server as a real process and talks RESP to it over TCP, so the tests don't depend on how the code is organised. They cover:
+- every command family
+- `BLPOP` and `XREAD BLOCK` waking up
+- `WATCH` aborting a transaction
+- pub/sub and `AUTH`
+- a primary and a replica with `WAIT`
+- the AOF surviving a restart
+- loading an RDB file written by a real `redis-server` (this test is skipped if `redis-server` isn't installed)
+
+## Benchmark
+
+[`bench/run.sh`](bench/run.sh) runs `redis-benchmark` (50 clients, 20,000 requests per command) against a real `redis-server` and against this server, one after the other on the same machine. These are the results on an Apple M2, running this server on Python 3.12:
+
+| Command | Real Redis 8.10 (req/s) | This server (req/s) | Speed vs Redis | p50 latency, this server |
+| --- | ---: | ---: | ---: | ---: |
+| `SET` | 165,289 | 55,866 | 34% | 0.66 ms |
+| `GET` | 196,078 | 57,971 | 30% | 0.60 ms |
+| `INCR` | 200,000 | 57,971 | 29% | 0.60 ms |
+| `LPUSH` | 185,185 | 49,383 | 27% | 0.65 ms |
+| `RPUSH` | 198,020 | 57,307 | 29% | 0.59 ms |
+| `LPOP` | 198,020 | 44,643 | 23% | 0.89 ms |
+
+The server reaches about 30% of Redis's throughput, using one thread per connection and a dict. The gap shows up most in the slowest requests. The p99 latency is around 3.5 ms here, against 0.25 ms for Redis, because Python's global interpreter lock (GIL) lets only one of the 50 threads run at a time.
+
+The benchmark also found two bugs, both now fixed:
+- **`CONFIG GET save`.** redis-benchmark sends this first. The server crashed that connection's thread, and the client hung waiting for a reply.
+- **`LPUSH`.** It rebuilt and printed the whole list on every call, which made it run at 2,328 req/s.
 
 ## Running it
 
